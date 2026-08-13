@@ -1,5 +1,5 @@
 // YTV — terminal-native streaming video player.
-// Phase 1/2: synthetic test pattern or local file playback at correct FPS.
+// Phase 1/2/3: synthetic pattern, local file, or URL streaming.
 //
 // Startup sequence:
 //  1. Set up panic handler (guarantees terminal restore on any panic).
@@ -7,14 +7,15 @@
 //  3. Defer terminal.Restore (guarantees restore on all exits).
 //  4. Start raw-stdin reader goroutine (raw mode kills SIGINT; we detect
 //     Ctrl+C as byte 0x03 from stdin and cancel the context ourselves).
-//  5. Query terminal size, choose frame source (local or synthetic).
+//  5. Query terminal size, choose frame source (stream/local/synthetic).
 //  6. Run render loop until context is cancelled or source is exhausted.
 //  7. Restore terminal and exit cleanly.
 //
 // Usage:
 //
-//	ytv              — synthetic test pattern (Phase 1)
-//	ytv <file>       — local video file via ffmpeg (Phase 2)
+//	ytv                   — synthetic test pattern (Phase 1)
+//	ytv <file>            — local video file via ffmpeg (Phase 2)
+//	ytv <http(s)://url>   — stream URL via yt-dlp + ffmpeg (Phase 3)
 package main
 
 import (
@@ -23,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"ytv/internal/frame"
 	"ytv/internal/renderer"
@@ -62,9 +64,15 @@ func main() {
 	// render loop runs forever.
 	//
 	// FIX: read raw stdin bytes in a goroutine. When we see 0x03 (Ctrl+C) or
-	// 0x1b (Escape), we cancel the context ourselves. This is portable,
-	// requires no platform-specific termios hacking, and gives us keyboard
-	// input infrastructure for Phase 7.
+	// q/Q we cancel the context ourselves. This is portable, requires no
+	// platform-specific termios hacking, and gives us keyboard input
+	// infrastructure for Phase 7.
+	//
+	// NOTE: 0x1b is deliberately NOT a quit trigger here. Terminals emit
+	// multi-byte escape sequences (CSI focus reports, bracket-paste starts,
+	// etc.) whose first byte is 0x1b; treating that byte alone as "quit"
+	// made playback exit silently and instantly if such a sequence arrived
+	// at startup. Ctrl+C and q/Q remain the quit keys.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -80,7 +88,6 @@ func main() {
 			}
 			switch buf[0] {
 			case 0x03, // Ctrl+C (ETX)
-				0x1b, // Escape
 				'q', 'Q':
 				cancel()
 				return
@@ -99,13 +106,34 @@ func main() {
 	// Reserve one row for status/prompt, avoiding scroll on narrow terminals.
 	renderRows := rows - 1
 
+	arg := ""
+	if len(os.Args) >= 2 {
+		arg = os.Args[1]
+	}
+
 	var src frame.FrameSource
 	fps := renderer.DefaultFPS
 
-	if len(os.Args) >= 2 {
+	switch {
+	case strings.HasPrefix(arg, "http://") || strings.HasPrefix(arg, "https://"):
+		// ── URL streaming mode (Phase 3) ──────────────────────────────────────
+		streamSrc, detectedFPS, err := source.NewStream(ctx, arg, cols, renderRows)
+		if err != nil {
+			// Ctrl+C during URL resolution is a clean shutdown, not an error.
+			if errors.Is(err, context.Canceled) {
+				return
+			}
+			term.Restore()
+			fmt.Fprintf(os.Stderr, "ytv: %v\n", err)
+			os.Exit(1)
+		}
+		defer streamSrc.Close()
+		src = streamSrc
+		fps = detectedFPS
+
+	case arg != "":
 		// ── Local file mode (Phase 2) ─────────────────────────────────────────
-		filePath := os.Args[1]
-		localSrc, detectedFPS, err := source.NewLocal(ctx, filePath, cols, renderRows)
+		localSrc, detectedFPS, err := source.NewLocal(ctx, arg, cols, renderRows)
 		if err != nil {
 			term.Restore()
 			fmt.Fprintf(os.Stderr, "ytv: %v\n", err)
@@ -114,7 +142,8 @@ func main() {
 		defer localSrc.Close()
 		src = localSrc
 		fps = detectedFPS
-	} else {
+
+	default:
 		// ── Synthetic mode (Phase 1) ──────────────────────────────────────────
 		src = source.NewSynthetic(cols, renderRows)
 	}
