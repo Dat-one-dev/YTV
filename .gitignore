@@ -1,0 +1,10 @@
+# Build artifacts
+/ytv
+
+# Media / test files
+*.mp4
+
+# Go
+*.exe
+*.test
+*.out
